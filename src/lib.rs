@@ -45,6 +45,9 @@
 #![deny(missing_docs, missing_debug_implementations)]
 
 mod divbuf;
+mod sync;
+#[cfg(all(test, loom))]
+mod tests;
 
 pub use self::divbuf::{
     Chunks,

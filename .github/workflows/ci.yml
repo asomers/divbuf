@@ -43,6 +43,10 @@ jobs:
         run: |
           rustup component add rust-src
           RUSTFLAGS="-Z sanitizer=address" cargo test --all-features --tests
+      - name: Loom
+        if: matrix.rust_version == 'nightly'
+        run: |
+          RUSTFLAGS="--cfg loom" cargo test --release --lib
       - name: Fmt
         if: matrix.rust_version == 'nightly'
         run: |
