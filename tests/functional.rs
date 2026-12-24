@@ -732,6 +732,56 @@ mod divbuf_inaccessible {
         drop(db0);
         dbi.try_mut().unwrap();
     }
+
+    /// Truncation that leaves the recorded window in bounds still upgrades.
+    #[test]
+    pub fn try_const_after_truncate_in_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let left = dbm.split_to(3);
+        let dbi = left.clone_inaccessible();
+        drop(left);
+        dbm.try_truncate(0).unwrap();
+        drop(dbm);
+        assert_eq!(&dbi.try_const().unwrap()[..], &[1, 2, 3]);
+    }
+
+    /// A window past the truncated length cannot be upgraded.
+    #[test]
+    pub fn try_const_after_truncate_out_of_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let tail = dbm.split_off(4);
+        let dbi = tail.clone_inaccessible();
+        dbm.unsplit(tail).unwrap();
+        dbm.try_truncate(3).unwrap();
+        drop(dbm);
+        dbi.try_const().unwrap_err();
+    }
+
+    #[test]
+    pub fn try_mut_after_truncate_in_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let left = dbm.split_to(3);
+        let dbi = left.clone_inaccessible();
+        drop(left);
+        dbm.try_truncate(0).unwrap();
+        drop(dbm);
+        assert_eq!(&dbi.try_mut().unwrap()[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    pub fn try_mut_after_truncate_out_of_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let tail = dbm.split_off(4);
+        let dbi = tail.clone_inaccessible();
+        dbm.unsplit(tail).unwrap();
+        dbm.try_truncate(3).unwrap();
+        drop(dbm);
+        dbi.try_mut().unwrap_err();
+    }
 }
 
 //

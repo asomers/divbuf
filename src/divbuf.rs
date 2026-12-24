@@ -1299,9 +1299,18 @@ impl io::Write for DivBufMut {
 }
 
 impl DivBufInaccessible {
+    /// Whether `[begin, begin + len)` still lies in the shared buffer.
+    fn window_fits(&self, inner_len: usize) -> bool {
+        self.begin
+            .checked_add(self.len)
+            .is_some_and(|end| end <= inner_len)
+    }
+
     /// Try to upgrade to a [`DivBuf`].
     ///
-    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer.
+    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer,
+    /// or if the recorded window no longer lies within the buffer (for example
+    /// because it was truncated).
     ///
     /// # Examples
     /// ```
@@ -1317,6 +1326,11 @@ impl DivBufInaccessible {
         if inner.accessors.fetch_add(1, Acquire) >> WRITER_SHIFT != 0 {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
+        } else if !self.window_fits(inner.len.load(Acquire)) {
+            inner.accessors.fetch_sub(1, Relaxed);
+            Err(Error(
+                "Cannot upgrade: the recorded window extends past the buffer",
+            ))
         } else {
             Ok(DivBuf {
                 inner: self.inner,
@@ -1328,7 +1342,9 @@ impl DivBufInaccessible {
 
     /// Try to upgrade to a [`DivBufMut`].
     ///
-    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer.
+    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer,
+    /// or if the recorded window no longer lies within the buffer (for example
+    /// because it was truncated).
     ///
     /// # Examples
     /// ```
@@ -1346,11 +1362,19 @@ impl DivBufInaccessible {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
-            Ok(DivBufMut {
-                inner: self.inner,
-                begin: self.begin,
-                len:   self.len,
-            })
+            if self.window_fits(inner.len.load(Acquire)) {
+                Ok(DivBufMut {
+                    inner: self.inner,
+                    begin: self.begin,
+                    len:   self.len,
+                })
+            } else {
+                inner.accessors.fetch_sub(ONE_WRITER, Relaxed);
+                Err(Error(
+                    "Cannot upgrade: the recorded window extends past the \
+                     buffer",
+                ))
+            }
         } else {
             Err(Error("Cannot upgrade when DivBufMuts are active"))
         }

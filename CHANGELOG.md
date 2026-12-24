@@ -28,6 +28,10 @@
   race with a live `DivBufMut`.
   ([#33](https://github.com/asomers/divbuf/pull/33))
 
+- `DivBufInaccessible::{try_const, try_mut}` now fail if the recorded window
+  extends past the buffer, for example after a later truncation.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 ## [0.4.1] - 2025-02-20
 
 ### Fixed
