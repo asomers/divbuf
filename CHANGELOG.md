@@ -4,6 +4,12 @@
 
 - The MSRV has been raised to 1.80.0.
 
+### Fixed
+
+- `Borrow` and `BorrowMut` now return the handle's window, matching `AsRef`
+  and `Deref`, instead of the entire backing `Vec`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 ## [0.4.1] - 2025-02-20
 
 ### Fixed

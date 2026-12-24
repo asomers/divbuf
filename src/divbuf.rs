@@ -684,8 +684,10 @@ impl AsRef<[u8]> for DivBuf {
 
 impl Borrow<[u8]> for DivBuf {
     fn borrow(&self) -> &[u8] {
-        let inner = unsafe { &*self.inner };
-        &inner.vec[..]
+        unsafe {
+            let inner = &*self.inner;
+            &inner.vec[self.begin..(self.begin + self.len)][..]
+        }
     }
 }
 
@@ -1087,15 +1089,19 @@ impl AsRef<[u8]> for DivBufMut {
 
 impl Borrow<[u8]> for DivBufMut {
     fn borrow(&self) -> &[u8] {
-        let inner = unsafe { &*self.inner };
-        &inner.vec[..]
+        unsafe {
+            let inner = &*self.inner;
+            &inner.vec[self.begin..(self.begin + self.len)][..]
+        }
     }
 }
 
 impl BorrowMut<[u8]> for DivBufMut {
     fn borrow_mut(&mut self) -> &mut [u8] {
-        let inner = unsafe { &mut *self.inner };
-        &mut inner.vec[..]
+        unsafe {
+            let inner = &mut *self.inner;
+            &mut inner.vec[self.begin..(self.begin + self.len)][..]
+        }
     }
 }
 

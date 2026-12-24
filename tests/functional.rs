@@ -365,6 +365,13 @@ mod divbuf_ {
         let db0 = dbs.try_const().unwrap();
         let s: &[u8] = db0.borrow();
         assert_eq!(s, &[1, 2, 3]);
+
+        let mut db_left = dbs.try_const().unwrap();
+        let db_right = db_left.split_off(1);
+        let left: &[u8] = db_left.borrow();
+        let right: &[u8] = db_right.borrow();
+        assert_eq!(left, &[1]);
+        assert_eq!(right, &[2, 3]);
     }
 
     #[test]
@@ -758,6 +765,17 @@ mod divbuf_mut {
     }
 
     #[test]
+    pub fn borrow_split() {
+        let dbs = DivBufShared::from(vec![1, 2, 3]);
+        let mut dbm_left = dbs.try_mut().unwrap();
+        let dbm_right = dbm_left.split_off(1);
+        let left: &[u8] = dbm_left.borrow();
+        let right: &[u8] = dbm_right.borrow();
+        assert_eq!(left, &[1]);
+        assert_eq!(right, &[2, 3]);
+    }
+
+    #[test]
     pub fn borrowmut() {
         let dbs = DivBufShared::from(vec![1, 2, 3]);
         {
@@ -768,6 +786,29 @@ mod divbuf_mut {
         let db0 = dbs.try_const().unwrap();
         let slice: &[u8] = &db0;
         assert_eq!(slice, &[9, 2, 3]);
+    }
+
+    #[test]
+    pub fn borrowmut_split() {
+        let dbs = DivBufShared::from(vec![1, 2, 3]);
+        let mut dbm_left = dbs.try_mut().unwrap();
+        let mut dbm_right = dbm_left.split_off(1);
+        {
+            let s: &mut [u8] = dbm_left.borrow_mut();
+            s[0] = 9;
+        }
+        let right: &[u8] = dbm_right.borrow();
+        assert_eq!(right, &[2, 3]);
+        {
+            let s: &mut [u8] = dbm_right.borrow_mut();
+            s[0] = 8;
+        }
+        let left: &[u8] = dbm_left.borrow();
+        assert_eq!(left, &[9]);
+        drop(dbm_left);
+        drop(dbm_right);
+        let db0 = dbs.try_const().unwrap();
+        assert_eq!(&db0[..], &[9, 8, 3]);
     }
 
     #[test]
