@@ -895,6 +895,15 @@ mod divbuf_mut {
     }
 
     #[test]
+    #[should_panic(expected = "extend when other DivBufMuts are active")]
+    pub fn extend_with_sibling() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let _left = dbm.split_to(3);
+        dbm.extend([7, 8, 9].iter());
+    }
+
+    #[test]
     pub fn freeze() {
         let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
         {
@@ -966,6 +975,16 @@ mod divbuf_mut {
         let mut dbm = dbs.try_mut().unwrap();
         let mut left_half = dbm.split_to(3);
         left_half.reserve(128);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserve when other DivBufMuts are active")]
+    pub fn reserve_with_sibling() {
+        let v = vec![1, 2, 3, 4, 5, 6];
+        let dbs = DivBufShared::from(v);
+        let mut dbm = dbs.try_mut().unwrap();
+        let _left_half = dbm.split_to(3);
+        dbm.reserve(128);
     }
 
     #[test]
@@ -1059,6 +1078,8 @@ mod divbuf_mut {
             // Extending from the middle of the vec should fail
             let mut dbm1 = dbm0.split_to(2);
             assert!(dbm1.try_extend([7, 8, 9].iter()).is_err());
+            // Extending a terminal handle should fail while a sibling exists
+            assert!(dbm0.try_extend([7, 8, 9].iter()).is_err());
         }
 
         // verify that dbs.inner.vec was extended the first time, but not the
@@ -1086,10 +1107,17 @@ mod divbuf_mut {
             assert!(dbm1.try_resize(3, 42).is_err());
             assert!(dbm1.try_resize(10, 42).is_err());
             assert_eq!(dbs.len(), 4);
-            // Resizing a terminal DivBufMut should work, even if it doesn't start
-            // at the vector's beginning
+            // Growing a terminal handle should fail while a sibling exists
+            assert!(dbm0.try_resize(5, 0).is_err());
+            assert_eq!(dbs.len(), 4);
+            // Shrinking a terminal DivBufMut still works with a sibling
+            assert!(dbm0.try_resize(1, 0).is_ok());
+            assert_eq!(&dbm0[..], &[3][..]);
+            drop(dbm1);
+            // Growing works again once this is the unique writer, even if it
+            // doesn't start at the vector's beginning
             assert!(dbm0.try_resize(5, 0).is_ok());
-            assert_eq!(&dbm0[..], &[3, 4, 0, 0, 0][..]);
+            assert_eq!(&dbm0[..], &[3, 0, 0, 0, 0][..]);
         }
     }
 

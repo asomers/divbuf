@@ -4,6 +4,11 @@
 
 - The MSRV has been raised to 1.80.0.
 
+- A terminal `DivBufMut` may `extend`, `try_extend`, `reserve`, or grow via
+  `try_resize` only when it is the unique writer, because growth may reallocate
+  the inner `Vec`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 ### Fixed
 
 - `Borrow` and `BorrowMut` now return the handle's window, matching `AsRef`

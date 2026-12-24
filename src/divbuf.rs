@@ -249,7 +249,10 @@ pub struct DivBuf {
 /// it can also be modified using the `Vec`-like methods [`extend`],
 /// [`try_extend`], [`reserve`], and [`try_truncate`].  Crucially, those methods
 /// will only work for terminal `DivBufMut`s.  That is, a `DivBufMut` whose
-/// range includes the end of the `DivBufShared`'s buffer.
+/// range includes the end of the `DivBufShared`'s buffer.  Growing the buffer
+/// ([`extend`], [`try_extend`], [`reserve`], and a growing [`try_resize`])
+/// additionally requires that this is the only `DivBufMut` for the shared
+/// storage, so a sibling handle cannot be left dangling after a reallocation.
 ///
 /// `divbuf` includes a primitive form of range-locking.  It's possible to have
 /// multiple `DivBufMut`s simultaneously referencing a single `DivBufShared`,
@@ -270,6 +273,7 @@ pub struct DivBuf {
 /// [`extend`]: #method.extend
 /// [`try_extend`]: #method.try_extend
 /// [`reserve`]: #method.reserve
+/// [`try_resize`]: #method.try_resize
 /// [`try_truncate`]: #method.try_truncate
 // LCOV_EXCL_START
 #[derive(Debug)]
@@ -920,6 +924,13 @@ impl DivBufMut {
         self.begin + self.len == oldlen
     }
 
+    /// Returns true if this is the only writer (and therefore the only
+    /// accessor) of the shared storage.
+    fn is_unique_writer(&self) -> bool {
+        let inner = unsafe { &*self.inner };
+        inner.accessors.load(Acquire) >> WRITER_SHIFT == 1
+    }
+
     /// Get the length of this `DivBufMut`, _not_ the underlying storage
     pub fn len(&self) -> usize {
         self.len
@@ -929,7 +940,7 @@ impl DivBufMut {
     /// into the buffer.
     ///
     /// Like [`extend`], this method will panic if the `DivBufMut` is
-    /// non-terminal.
+    /// non-terminal, or if other `DivBufMut`s share the same storage.
     ///
     /// [`extend`]: #method.extend
     pub fn reserve(&mut self, additional: usize) {
@@ -938,6 +949,10 @@ impl DivBufMut {
         assert!(
             self.is_terminal(),
             "Can't reserve from the middle of a buffer"
+        );
+        assert!(
+            self.is_unique_writer(),
+            "Can't reserve when other DivBufMuts are active"
         );
         let inner = unsafe { &*self.inner };
         unsafe { inner.vec_mut().reserve(additional) }
@@ -1010,8 +1025,10 @@ impl DivBufMut {
     ///
     /// If this `DivBufMut` is not terminal, that is if it does not extend to
     /// the end of the `DivBufShared`, then this operation will return an error
-    /// and the buffer will not be modified.  The [`extend`] method from the
-    /// `Extend` Trait, by contrast, will panic under the same condition.
+    /// and the buffer will not be modified.  It will also fail if other
+    /// `DivBufMut`s share the same storage, so a reallocation cannot dangle a
+    /// sibling handle.  The [`extend`] method from the `Extend` Trait, by
+    /// contrast, will panic under the same conditions.
     ///
     /// # Examples
     /// ```
@@ -1026,11 +1043,13 @@ impl DivBufMut {
     where
         T: IntoIterator<Item = &'a u8>,
     {
-        if self.is_terminal() {
+        if !self.is_terminal() {
+            Err(Error("Can't extend into the middle of a buffer"))
+        } else if !self.is_unique_writer() {
+            Err(Error("Can't extend when other DivBufMuts are active"))
+        } else {
             self.extend_unchecked(iter);
             Ok(())
-        } else {
-            Err(Error("Can't extend into the middle of a buffer"))
         }
     }
 
@@ -1043,7 +1062,8 @@ impl DivBufMut {
     ///
     /// If this `DivBufMut` is not terminal, that is if it does not extend to
     /// the end of the `DivBufShared`, then this operation will return an error
-    /// and the buffer will not be modified.
+    /// and the buffer will not be modified.  Growing the buffer additionally
+    /// requires that this is the only `DivBufMut` for the shared storage.
     ///
     /// # Examples
     /// ```
@@ -1058,13 +1078,15 @@ impl DivBufMut {
         new_len: usize,
         value: u8,
     ) -> Result<(), Error> {
-        if self.is_terminal() {
+        if !self.is_terminal() {
+            Err(Error("Can't resize from a non-terminal buffer"))
+        } else if new_len > self.len && !self.is_unique_writer() {
+            Err(Error("Can't grow when other DivBufMuts are active"))
+        } else {
             let inner = unsafe { &*self.inner };
             unsafe { inner.vec_mut().resize(new_len + self.begin, value) };
             self.len = new_len;
             Ok(())
-        } else {
-            Err(Error("Can't resize from a non-terminal buffer"))
         }
     }
 
@@ -1177,10 +1199,14 @@ impl<'a> Extend<&'a u8> for DivBufMut {
         T: IntoIterator<Item = &'a u8>,
     {
         // panic if this DivBufMut does not extend to the end of the
-        // DivBufShared
+        // DivBufShared, or if other writers share the storage
         assert!(
             self.is_terminal(),
             "Can't extend into the middle of a buffer"
+        );
+        assert!(
+            self.is_unique_writer(),
+            "Can't extend when other DivBufMuts are active"
         );
         self.extend_unchecked(iter);
     }
