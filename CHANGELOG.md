@@ -20,6 +20,14 @@
   the Stacked Borrows memory model.
   ([#33](https://github.com/asomers/divbuf/pull/33))
 
+- `DivBufShared::{len, capacity, is_empty}` no longer race with a live
+  `DivBufMut`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `Debug` for `DivBufShared` no longer prints the inner `Vec`, which could
+  race with a live `DivBufMut`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 ## [0.4.1] - 2025-02-20
 
 ### Fixed

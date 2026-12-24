@@ -118,6 +118,10 @@ impl Iterator for ChunksMut {
 // LCOV_EXCL_START
 struct Inner {
     vec:       UnsafeCell<Vec<u8>>,
+    /// Mirrors `vec.len()`, for lock-free reads from `DivBufShared`.
+    len:       AtomicUsize,
+    /// Mirrors `vec.capacity()`, for lock-free reads from `DivBufShared`.
+    capacity:  AtomicUsize,
     /// Stores the number of readers in the low half, and writers in the high
     /// half.
     accessors: AtomicUsize,
@@ -127,8 +131,10 @@ struct Inner {
 
 impl Debug for Inner {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        // Do not read `vec`; a `DivBufMut` may be mutating it concurrently.
         f.debug_struct("Inner")
-            .field("vec", self.vec())
+            .field("len", &self.len.load(Relaxed))
+            .field("capacity", &self.capacity.load(Relaxed))
             .field("accessors", &self.accessors)
             .field("sharers", &self.sharers)
             .finish()
@@ -150,6 +156,14 @@ impl Inner {
     /// another unique borrow of it.
     unsafe fn vec_mut(&self) -> &mut Vec<u8> {
         &mut *self.vec.get()
+    }
+
+    /// Copy `Vec` length and capacity into the atomics that `DivBufShared`
+    /// getters load. Call after any mutation of the `Vec` header.
+    fn publish_vec_meta(&self) {
+        let v = self.vec();
+        self.len.store(v.len(), Release);
+        self.capacity.store(v.capacity(), Release);
     }
 
     /// # Safety
@@ -302,19 +316,18 @@ impl DivBufShared {
     /// Returns the number of bytes the buffer can hold without reallocating.
     pub fn capacity(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec().capacity()
+        inner.capacity.load(Acquire)
     }
 
     /// Returns true if the `DivBufShared` has length 0
     pub fn is_empty(&self) -> bool {
-        let inner = unsafe { &*self.inner };
-        inner.vec().is_empty()
+        self.len() == 0
     }
 
     /// Returns the number of bytes contained in this buffer.
     pub fn len(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec().len()
+        inner.len.load(Acquire)
     }
 
     #[deprecated(since = "0.3.1", note = "use try_const instead")]
@@ -342,7 +355,7 @@ impl DivBufShared {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
         } else {
-            let l = inner.vec().len();
+            let l = inner.len.load(Acquire);
             Ok(DivBuf {
                 inner: self.inner,
                 begin: 0,
@@ -371,7 +384,7 @@ impl DivBufShared {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
-            let l = inner.vec().len();
+            let l = inner.len.load(Acquire);
             Ok(DivBufMut {
                 inner: self.inner,
                 begin: 0,
@@ -448,6 +461,8 @@ impl From<Vec<u8>> for DivBufShared {
         let rc = AtomicUsize::new(0);
         let sharers = AtomicUsize::new(1);
         let inner = Box::new(Inner {
+            len: AtomicUsize::new(src.len()),
+            capacity: AtomicUsize::new(src.capacity()),
             vec: UnsafeCell::new(src),
             accessors: rc,
             sharers,
@@ -851,10 +866,15 @@ impl DivBufMut {
     where
         T: IntoIterator<Item = &'a u8>,
     {
-        let vec = unsafe { (*self.inner).vec_mut() };
-        let oldlen = vec.len();
-        vec.extend(iter);
-        self.len += vec.len() - oldlen;
+        let inner = unsafe { &*self.inner };
+        let oldlen = {
+            let vec = unsafe { inner.vec_mut() };
+            let oldlen = vec.len();
+            vec.extend(iter);
+            vec.len() - oldlen
+        };
+        self.len += oldlen;
+        inner.publish_vec_meta();
     }
 
     /// Downgrade this `DivBufMut` into a read-only `DivBuf`
@@ -920,7 +940,7 @@ impl DivBufMut {
     /// Returns true if the `DivBufMut` extends to the end of the `DivBufShared`
     fn is_terminal(&self) -> bool {
         let inner = unsafe { &*self.inner };
-        let oldlen = inner.vec().len();
+        let oldlen = inner.len.load(Acquire);
         self.begin + self.len == oldlen
     }
 
@@ -955,7 +975,8 @@ impl DivBufMut {
             "Can't reserve when other DivBufMuts are active"
         );
         let inner = unsafe { &*self.inner };
-        unsafe { inner.vec_mut().reserve(additional) }
+        unsafe { inner.vec_mut().reserve(additional) };
+        inner.publish_vec_meta();
     }
 
     /// Splits the DivBufMut into two at the given index.
@@ -1085,6 +1106,7 @@ impl DivBufMut {
         } else {
             let inner = unsafe { &*self.inner };
             unsafe { inner.vec_mut().resize(new_len + self.begin, value) };
+            inner.publish_vec_meta();
             self.len = new_len;
             Ok(())
         }
@@ -1113,6 +1135,7 @@ impl DivBufMut {
         if self.is_terminal() {
             let inner = unsafe { &*self.inner };
             unsafe { inner.vec_mut().truncate(self.begin + len) };
+            inner.publish_vec_meta();
             self.len = cmp::min(self.len, len);
             Ok(())
         } else {

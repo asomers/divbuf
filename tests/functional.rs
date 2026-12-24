@@ -197,8 +197,8 @@ mod divbufshared {
         let v = Vec::<u8>::with_capacity(64);
         let dbs = DivBufShared::from(v);
         let output = format!("{:?}", dbs);
-        let expected = "DivBufShared { inner: Inner { vec: [], accessors: 0, \
-                        sharers: 1 } }";
+        let expected = "DivBufShared { inner: Inner { len: 0, capacity: 64, \
+                        accessors: 0, sharers: 1 } }";
         assert_eq!(output, expected);
     }
 
@@ -1138,8 +1138,8 @@ mod divbuf_mut {
             let mut dbm1 = dbm0.split_to(2);
             assert!(dbm1.try_truncate(3).is_err());
             assert_eq!(dbs.len(), 4);
-            // Truncating a terminal DivBufMut should work, even if it doesn't start
-            // at the vector's beginning
+            // Truncating a terminal DivBufMut should work, even if it doesn't
+            // start at the vector's beginning
             assert!(dbm0.try_truncate(1).is_ok());
             assert_eq!(dbs.len(), 3);
         }
