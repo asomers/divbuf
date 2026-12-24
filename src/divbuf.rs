@@ -126,10 +126,13 @@ struct Inner {
     /// Mirrors `vec.capacity()`, for lock-free reads from `DivBufShared`.
     capacity:  AtomicUsize,
     /// Stores the number of readers in the low half, and writers in the high
-    /// half.
+    /// half. Used only as the reader/writer gate, not as an ownership count.
     accessors: AtomicUsize,
-    /// Stores the total number of DivBufShareds owning this Inner
+    /// Stores the number of `DivBufShared` and `DivBufInaccessible` handles.
     sharers:   AtomicUsize,
+    /// Total living handles (`DivBufShared`, `DivBuf`, `DivBufMut`, and
+    /// `DivBufInaccessible`). `Inner` is freed only when this hits zero.
+    refs:      AtomicUsize,
 }
 
 impl Debug for Inner {
@@ -140,12 +143,28 @@ impl Debug for Inner {
             .field("capacity", &self.capacity.load(Relaxed))
             .field("accessors", &self.accessors)
             .field("sharers", &self.sharers)
+            .field("refs", &self.refs)
             .finish()
     }
 }
 // LCOV_EXCL_STOP
 
 impl Inner {
+    fn inc_refs(&self) {
+        self.refs.fetch_add(1, Relaxed);
+    }
+
+    /// Decrement the total handle count. If this was the last handle, fence
+    /// and free `inner`.
+    unsafe fn release(inner: *mut Inner) {
+        if (*inner).refs.fetch_sub(1, Release) == 1 {
+            // See the comments in std::sync::Arc::drop for why the fence is
+            // required.
+            atomic::fence(Acquire);
+            drop(Box::from_raw(inner));
+        }
+    }
+
     fn with_vec<F, R>(&self, f: F) -> R
     where
         F: FnOnce(&Vec<u8>) -> R,
@@ -368,6 +387,7 @@ impl DivBufShared {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
         } else {
+            inner.inc_refs();
             let l = inner.len.load(Acquire);
             Ok(DivBuf {
                 inner: self.inner,
@@ -397,6 +417,7 @@ impl DivBufShared {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
+            inner.inc_refs();
             let l = inner.len.load(Acquire);
             Ok(DivBufMut {
                 inner: self.inner,
@@ -450,15 +471,9 @@ impl Debug for DivBufShared {
 impl Drop for DivBufShared {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.sharers.fetch_sub(1, Release) == 1
-            && inner.accessors.load(Relaxed) == 0
-        {
-            // See the comments in std::sync::Arc::drop for why the fence is
-            // required.
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.sharers.fetch_sub(1, Relaxed);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -471,14 +486,13 @@ impl<'a> From<&'a [u8]> for DivBufShared {
 
 impl From<Vec<u8>> for DivBufShared {
     fn from(src: Vec<u8>) -> DivBufShared {
-        let rc = AtomicUsize::new(0);
-        let sharers = AtomicUsize::new(1);
         let inner = Box::new(Inner {
-            len: AtomicUsize::new(src.len()),
-            capacity: AtomicUsize::new(src.capacity()),
-            vec: UnsafeCell::new(src),
-            accessors: rc,
-            sharers,
+            len:       AtomicUsize::new(src.len()),
+            capacity:  AtomicUsize::new(src.capacity()),
+            vec:       UnsafeCell::new(src),
+            accessors: AtomicUsize::new(0),
+            sharers:   AtomicUsize::new(1),
+            refs:      AtomicUsize::new(1),
         });
         DivBufShared {
             inner: Box::into_raw(inner),
@@ -506,9 +520,7 @@ impl TryFrom<DivBufShared> for Vec<u8> {
     /// ```
     fn try_from(buf: DivBufShared) -> Result<Self, Self::Error> {
         let inner = unsafe { &*buf.inner };
-        if inner.sharers.load(Acquire) == 1
-            && inner.accessors.load(Acquire) == 0
-        {
+        if inner.refs.load(Acquire) == 1 {
             // See the comments in std::sync::Arc::drop for why the fence is
             // required.
             atomic::fence(Acquire);
@@ -544,6 +556,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -604,6 +617,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         DivBuf {
             inner: self.inner,
             begin: self.begin + begin,
@@ -662,6 +676,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         let right_half = DivBuf {
             inner: self.inner,
             begin: self.begin + at,
@@ -692,6 +707,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         let left_half = DivBuf {
             inner: self.inner,
             begin: self.begin,
@@ -800,13 +816,9 @@ impl Clone for DivBuf {
 impl Drop for DivBuf {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.accessors.fetch_sub(1, Release) == 1
-            && inner.sharers.load(Relaxed) == 0
-        {
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.accessors.fetch_sub(1, Release);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -867,6 +879,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -912,6 +925,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         DivBuf {
             inner: self.inner,
             begin: self.begin,
@@ -1015,6 +1029,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(ONE_WRITER, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         let right_half = DivBufMut {
             inner: self.inner,
             begin: self.begin + at,
@@ -1045,6 +1060,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(ONE_WRITER, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         let left_half = DivBufMut {
             inner: self.inner,
             begin: self.begin,
@@ -1222,13 +1238,9 @@ impl ops::DerefMut for DivBufMut {
 impl Drop for DivBufMut {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.accessors.fetch_sub(ONE_WRITER, Release) == ONE_WRITER
-            && inner.sharers.load(Relaxed) == 0
-        {
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.accessors.fetch_sub(ONE_WRITER, Release);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -1349,6 +1361,7 @@ impl DivBufInaccessible {
                 "Cannot upgrade: the recorded window extends past the buffer",
             ))
         } else {
+            inner.inc_refs();
             Ok(DivBuf {
                 inner: self.inner,
                 begin: self.begin,
@@ -1380,6 +1393,7 @@ impl DivBufInaccessible {
             .is_ok()
         {
             if self.window_fits(inner.len.load(Acquire)) {
+                inner.inc_refs();
                 Ok(DivBufMut {
                     inner: self.inner,
                     begin: self.begin,
@@ -1403,6 +1417,7 @@ impl Clone for DivBufInaccessible {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -1414,15 +1429,9 @@ impl Clone for DivBufInaccessible {
 impl Drop for DivBufInaccessible {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.sharers.fetch_sub(1, Release) == 1
-            && inner.accessors.load(Relaxed) == 0
-        {
-            // See the comments in std::sync::Arc::drop for why the fence is
-            // required.
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.sharers.fetch_sub(1, Relaxed);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }

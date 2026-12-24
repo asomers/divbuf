@@ -121,6 +121,20 @@ fn inaccessible_vs_writer() {
     })
 }
 
+/// Drop a `DivBuf` and its `DivBufShared` on different threads.  The inner
+/// buffer must be freed exactly once.
+#[test]
+fn drop_divbuf_vs_divbufshared() {
+    loom::model(|| {
+        let dbs = DivBufShared::from(vec![0, 1]);
+        let db = dbs.try_const().unwrap();
+        let t_db = thread::spawn(move || drop(db));
+        let t_dbs = thread::spawn(move || drop(dbs));
+        t_db.join().unwrap();
+        t_dbs.join().unwrap();
+    })
+}
+
 /// A unique `DivBuf::try_mut` races `DivBufShared::try_const`.  They must not
 /// both succeed.
 #[test]

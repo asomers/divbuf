@@ -198,7 +198,7 @@ mod divbufshared {
         let dbs = DivBufShared::from(v);
         let output = format!("{:?}", dbs);
         let expected = "DivBufShared { inner: Inner { len: 0, capacity: 64, \
-                        accessors: 0, sharers: 1 } }";
+                        accessors: 0, sharers: 1, refs: 1 } }";
         assert_eq!(output, expected);
     }
 

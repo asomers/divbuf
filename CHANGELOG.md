@@ -11,6 +11,10 @@
 
 ### Fixed
 
+- Dropping a `DivBuf` (or `DivBufMut`) concurrently with its `DivBufShared` no
+  longer double-frees or leaks the inner buffer.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 - `Borrow` and `BorrowMut` now return the handle's window, matching `AsRef`
   and `Deref`, instead of the entire backing `Vec`.
   ([#33](https://github.com/asomers/divbuf/pull/33))
