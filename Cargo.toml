@@ -14,7 +14,6 @@ categories = ["data-structures"]
 keywords = ["buffers", "io", "zero-copy"]
 exclude       = [
     ".gitignore",
-    ".travis.yml"
 ]
 rust-version = "1.80"
 
