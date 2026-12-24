@@ -11,7 +11,7 @@
 //! This crate is similar to [`bytes`], but with a few key differences:
 //! - `bytes` is a COW crate.  Data will be shared between multiple objects as
 //!   much as possible, but sometimes the data will be copied to new storage.
-//!   `divbuf`, onthe other hand, will _never_ copy data unless explicitly
+//!   `divbuf`, on the other hand, will _never_ copy data unless explicitly
 //!   requested.
 //! - A `BytesMut` object always has the sole ability to access its own data.
 //!   Once a `BytesMut` object is created, there is no other way to modify or
@@ -42,9 +42,12 @@
 //!
 //! [`bytes`]: https://carllerche.github.io/bytes/bytes/index.html
 #![cfg_attr(docsrs, feature(doc_cfg))]
-#![deny(warnings, missing_docs, missing_debug_implementations)]
+#![deny(missing_docs, missing_debug_implementations)]
 
 mod divbuf;
+mod sync;
+#[cfg(all(test, loom))]
+mod tests;
 
 pub use self::divbuf::{
     Chunks,

@@ -24,6 +24,12 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 experimental = []
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [dependencies]
 
 [dev-dependencies]

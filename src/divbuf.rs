@@ -10,11 +10,16 @@ use std::{
     mem,
     ops,
     ptr,
-    sync::atomic::{
+    slice,
+};
+
+use crate::sync::{
+    atomic::{
         self,
         AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release},
     },
+    cell::UnsafeCell,
 };
 
 #[cfg(target_pointer_width = "64")]
@@ -114,16 +119,113 @@ impl Iterator for ChunksMut {
 }
 
 // LCOV_EXCL_START
-#[derive(Debug)]
 struct Inner {
-    vec:       Vec<u8>,
+    vec:       UnsafeCell<Vec<u8>>,
+    /// Mirrors `vec.len()`, for lock-free reads from `DivBufShared`.
+    len:       AtomicUsize,
+    /// Mirrors `vec.capacity()`, for lock-free reads from `DivBufShared`.
+    capacity:  AtomicUsize,
     /// Stores the number of readers in the low half, and writers in the high
-    /// half.
+    /// half. Used only as the reader/writer gate, not as an ownership count.
     accessors: AtomicUsize,
-    /// Stores the total number of DivBufShareds owning this Inner
+    /// Stores the number of `DivBufShared` and `DivBufInaccessible` handles.
     sharers:   AtomicUsize,
+    /// Total living handles (`DivBufShared`, `DivBuf`, `DivBufMut`, and
+    /// `DivBufInaccessible`). `Inner` is freed only when this hits zero.
+    refs:      AtomicUsize,
+}
+
+impl Debug for Inner {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        // Do not read `vec`; a `DivBufMut` may be mutating it concurrently.
+        f.debug_struct("Inner")
+            .field("len", &self.len.load(Relaxed))
+            .field("capacity", &self.capacity.load(Relaxed))
+            .field("accessors", &self.accessors)
+            .field("sharers", &self.sharers)
+            .field("refs", &self.refs)
+            .finish()
+    }
 }
 // LCOV_EXCL_STOP
+
+impl Inner {
+    fn inc_refs(&self) {
+        self.refs.fetch_add(1, Relaxed);
+    }
+
+    /// Decrement the total handle count. If this was the last handle, fence
+    /// and free `inner`.
+    unsafe fn release(inner: *mut Inner) {
+        if (*inner).refs.fetch_sub(1, Release) == 1 {
+            // See the comments in std::sync::Arc::drop for why the fence is
+            // required.
+            atomic::fence(Acquire);
+            drop(Box::from_raw(inner));
+        }
+    }
+
+    fn with_vec<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&Vec<u8>) -> R,
+    {
+        // SAFETY: `vec` is only mutated through `with_vec_mut`, which never
+        // forms `&mut Inner`. Shared references to `Inner` may exist on other
+        // handles at the same time.
+        self.vec.with(|ptr| f(unsafe { &*ptr }))
+    }
+
+    /// # Safety
+    ///
+    /// Caller must ensure this unique borrow of the `Vec` does not overlap
+    /// another unique borrow of it.
+    unsafe fn with_vec_mut<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce(&mut Vec<u8>) -> R,
+    {
+        self.vec.with_mut(|ptr| f(&mut *ptr))
+    }
+
+    /// Copy `Vec` length and capacity into the atomics that `DivBufShared`
+    /// getters load. Call after any mutation of the `Vec` header.
+    fn publish_vec_meta(&self) {
+        self.with_vec(|v| {
+            self.len.store(v.len(), Release);
+            self.capacity.store(v.capacity(), Release);
+        });
+    }
+
+    /// # Safety
+    ///
+    /// `begin + len` must be in bounds, and the returned slice must not
+    /// overlap a live unique borrow of the same bytes.
+    unsafe fn slice(&self, begin: usize, len: usize) -> &[u8] {
+        self.vec.with(|ptr| {
+            let vec = &*ptr;
+            debug_assert!(begin
+                .checked_add(len)
+                .is_some_and(|end| end <= vec.len()));
+            slice::from_raw_parts(vec.as_ptr().add(begin), len)
+        })
+    }
+
+    /// # Safety
+    ///
+    /// `begin + len` must be in bounds, and the returned slice must not
+    /// overlap a live unique borrow of the same bytes.
+    #[allow(clippy::mut_from_ref)] // Unsafe for a reason.
+    unsafe fn slice_mut(&self, begin: usize, len: usize) -> &mut [u8] {
+        self.vec.with_mut(|ptr| {
+            let vec = &*ptr;
+            debug_assert!(begin
+                .checked_add(len)
+                .is_some_and(|end| end <= vec.len()));
+            // Use `as_ptr` rather than `as_mut_ptr` so we do not unique-borrow
+            // the entire `Vec` while sibling windows may be live.
+            slice::from_raw_parts_mut(vec.as_ptr().add(begin) as *mut u8, len)
+        })
+    }
+}
 
 /// The "entry point" to the `divbuf` crate.
 ///
@@ -193,7 +295,10 @@ pub struct DivBuf {
 /// it can also be modified using the `Vec`-like methods [`extend`],
 /// [`try_extend`], [`reserve`], and [`try_truncate`].  Crucially, those methods
 /// will only work for terminal `DivBufMut`s.  That is, a `DivBufMut` whose
-/// range includes the end of the `DivBufShared`'s buffer.
+/// range includes the end of the `DivBufShared`'s buffer.  Growing the buffer
+/// ([`extend`], [`try_extend`], [`reserve`], and a growing [`try_resize`])
+/// additionally requires that this is the only `DivBufMut` for the shared
+/// storage, so a sibling handle cannot be left dangling after a reallocation.
 ///
 /// `divbuf` includes a primitive form of range-locking.  It's possible to have
 /// multiple `DivBufMut`s simultaneously referencing a single `DivBufShared`,
@@ -214,6 +319,7 @@ pub struct DivBuf {
 /// [`extend`]: #method.extend
 /// [`try_extend`]: #method.try_extend
 /// [`reserve`]: #method.reserve
+/// [`try_resize`]: #method.try_resize
 /// [`try_truncate`]: #method.try_truncate
 // LCOV_EXCL_START
 #[derive(Debug)]
@@ -242,19 +348,18 @@ impl DivBufShared {
     /// Returns the number of bytes the buffer can hold without reallocating.
     pub fn capacity(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec.capacity()
+        inner.capacity.load(Acquire)
     }
 
     /// Returns true if the `DivBufShared` has length 0
     pub fn is_empty(&self) -> bool {
-        let inner = unsafe { &*self.inner };
-        inner.vec.is_empty()
+        self.len() == 0
     }
 
     /// Returns the number of bytes contained in this buffer.
     pub fn len(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec.len()
+        inner.len.load(Acquire)
     }
 
     #[deprecated(since = "0.3.1", note = "use try_const instead")]
@@ -282,7 +387,8 @@ impl DivBufShared {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
         } else {
-            let l = inner.vec.len();
+            inner.inc_refs();
+            let l = inner.len.load(Acquire);
             Ok(DivBuf {
                 inner: self.inner,
                 begin: 0,
@@ -311,7 +417,8 @@ impl DivBufShared {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
-            let l = inner.vec.len();
+            inner.inc_refs();
+            let l = inner.len.load(Acquire);
             Ok(DivBufMut {
                 inner: self.inner,
                 begin: 0,
@@ -364,15 +471,9 @@ impl Debug for DivBufShared {
 impl Drop for DivBufShared {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.sharers.fetch_sub(1, Release) == 1
-            && inner.accessors.load(Relaxed) == 0
-        {
-            // See the comments in std::sync::Arc::drop for why the fence is
-            // required.
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.sharers.fetch_sub(1, Relaxed);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -385,12 +486,13 @@ impl<'a> From<&'a [u8]> for DivBufShared {
 
 impl From<Vec<u8>> for DivBufShared {
     fn from(src: Vec<u8>) -> DivBufShared {
-        let rc = AtomicUsize::new(0);
-        let sharers = AtomicUsize::new(1);
         let inner = Box::new(Inner {
-            vec: src,
-            accessors: rc,
-            sharers,
+            len:       AtomicUsize::new(src.len()),
+            capacity:  AtomicUsize::new(src.capacity()),
+            vec:       UnsafeCell::new(src),
+            accessors: AtomicUsize::new(0),
+            sharers:   AtomicUsize::new(1),
+            refs:      AtomicUsize::new(1),
         });
         DivBufShared {
             inner: Box::into_raw(inner),
@@ -418,15 +520,13 @@ impl TryFrom<DivBufShared> for Vec<u8> {
     /// ```
     fn try_from(buf: DivBufShared) -> Result<Self, Self::Error> {
         let inner = unsafe { &*buf.inner };
-        if inner.sharers.load(Acquire) == 1
-            && inner.accessors.load(Acquire) == 0
-        {
+        if inner.refs.load(Acquire) == 1 {
             // See the comments in std::sync::Arc::drop for why the fence is
             // required.
             atomic::fence(Acquire);
-            let mut inner_box = unsafe { Box::from_raw(buf.inner) };
+            let inner_box = unsafe { Box::from_raw(buf.inner) };
             mem::forget(buf);
-            Ok(mem::take(&mut inner_box.vec))
+            Ok(inner_box.vec.into_inner())
         } else {
             Err(buf)
         }
@@ -456,6 +556,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -465,7 +566,7 @@ impl DivBuf {
 
     /// Break the buffer up into equal sized chunks
     ///
-    /// Returns an interator which will yield equal sized chunks as smaller
+    /// Returns an iterator which will yield equal sized chunks as smaller
     /// `DivBuf`s.  If the `DivBuf` is not evenly divisible by `size`, then the
     /// last chunk will be smaller.  This method is based on
     /// `slice::chunks`, but with a few key differences:
@@ -516,6 +617,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         DivBuf {
             inner: self.inner,
             begin: self.begin + begin,
@@ -574,6 +676,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         let right_half = DivBuf {
             inner: self.inner,
             begin: self.begin + at,
@@ -604,6 +707,7 @@ impl DivBuf {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors & READER_MASK > 0);
+        inner.inc_refs();
         let left_half = DivBuf {
             inner: self.inner,
             begin: self.begin,
@@ -675,17 +779,13 @@ impl DivBuf {
 
 impl AsRef<[u8]> for DivBuf {
     fn as_ref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl Borrow<[u8]> for DivBuf {
     fn borrow(&self) -> &[u8] {
-        let inner = unsafe { &*self.inner };
-        &inner.vec[..]
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
@@ -703,10 +803,7 @@ impl ops::Deref for DivBuf {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
@@ -719,13 +816,9 @@ impl Clone for DivBuf {
 impl Drop for DivBuf {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.accessors.fetch_sub(1, Release) == 1
-            && inner.sharers.load(Relaxed) == 0
-        {
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.accessors.fetch_sub(1, Release);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -786,6 +879,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -798,10 +892,16 @@ impl DivBufMut {
     where
         T: IntoIterator<Item = &'a u8>,
     {
-        let inner = unsafe { &mut *self.inner };
-        let oldlen = inner.vec.len();
-        inner.vec.extend(iter);
-        self.len += inner.vec.len() - oldlen;
+        let inner = unsafe { &*self.inner };
+        let oldlen = unsafe {
+            inner.with_vec_mut(|vec| {
+                let oldlen = vec.len();
+                vec.extend(iter);
+                vec.len() - oldlen
+            })
+        };
+        self.len += oldlen;
+        inner.publish_vec_meta();
     }
 
     /// Downgrade this `DivBufMut` into a read-only `DivBuf`
@@ -820,11 +920,12 @@ impl DivBufMut {
     /// [`try_mut`]: struct.DivBuf.html#method.try_mut
     pub fn freeze(self) -> DivBuf {
         // Construct a new DivBuf, then drop self.  We know that there are no
-        // other DivButMuts that overlap with this one, so it's safe to create a
+        // other DivBufMuts that overlap with this one, so it's safe to create a
         // DivBuf whose range is restricted to what self covers
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         DivBuf {
             inner: self.inner,
             begin: self.begin,
@@ -834,7 +935,7 @@ impl DivBufMut {
 
     /// Break the buffer up into equal sized chunks
     ///
-    /// Returns an interator which will yield equal sized chunks as smaller
+    /// Returns an iterator which will yield equal sized chunks as smaller
     /// `DivBufMut`s.  If the `DivBufMut` is not evenly divisible by `size`,
     /// then the last chunk will be smaller.  This method is based on
     /// `slice::chunk_muts`, but with a few key differences:
@@ -867,8 +968,15 @@ impl DivBufMut {
     /// Returns true if the `DivBufMut` extends to the end of the `DivBufShared`
     fn is_terminal(&self) -> bool {
         let inner = unsafe { &*self.inner };
-        let oldlen = inner.vec.len();
+        let oldlen = inner.len.load(Acquire);
         self.begin + self.len == oldlen
+    }
+
+    /// Returns true if this is the only writer (and therefore the only
+    /// accessor) of the shared storage.
+    fn is_unique_writer(&self) -> bool {
+        let inner = unsafe { &*self.inner };
+        inner.accessors.load(Acquire) >> WRITER_SHIFT == 1
     }
 
     /// Get the length of this `DivBufMut`, _not_ the underlying storage
@@ -880,7 +988,7 @@ impl DivBufMut {
     /// into the buffer.
     ///
     /// Like [`extend`], this method will panic if the `DivBufMut` is
-    /// non-terminal.
+    /// non-terminal, or if other `DivBufMut`s share the same storage.
     ///
     /// [`extend`]: #method.extend
     pub fn reserve(&mut self, additional: usize) {
@@ -890,8 +998,13 @@ impl DivBufMut {
             self.is_terminal(),
             "Can't reserve from the middle of a buffer"
         );
-        let inner = unsafe { &mut *self.inner };
-        inner.vec.reserve(additional)
+        assert!(
+            self.is_unique_writer(),
+            "Can't reserve when other DivBufMuts are active"
+        );
+        let inner = unsafe { &*self.inner };
+        unsafe { inner.with_vec_mut(|vec| vec.reserve(additional)) };
+        inner.publish_vec_meta();
     }
 
     /// Splits the DivBufMut into two at the given index.
@@ -916,6 +1029,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(ONE_WRITER, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         let right_half = DivBufMut {
             inner: self.inner,
             begin: self.begin + at,
@@ -946,6 +1060,7 @@ impl DivBufMut {
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(ONE_WRITER, Relaxed);
         debug_assert!(old_accessors >> WRITER_SHIFT > 0);
+        inner.inc_refs();
         let left_half = DivBufMut {
             inner: self.inner,
             begin: self.begin,
@@ -961,8 +1076,10 @@ impl DivBufMut {
     ///
     /// If this `DivBufMut` is not terminal, that is if it does not extend to
     /// the end of the `DivBufShared`, then this operation will return an error
-    /// and the buffer will not be modified.  The [`extend`] method from the
-    /// `Extend` Trait, by contrast, will panic under the same condition.
+    /// and the buffer will not be modified.  It will also fail if other
+    /// `DivBufMut`s share the same storage, so a reallocation cannot dangle a
+    /// sibling handle.  The [`extend`] method from the `Extend` Trait, by
+    /// contrast, will panic under the same conditions.
     ///
     /// # Examples
     /// ```
@@ -977,11 +1094,13 @@ impl DivBufMut {
     where
         T: IntoIterator<Item = &'a u8>,
     {
-        if self.is_terminal() {
+        if !self.is_terminal() {
+            Err(Error("Can't extend into the middle of a buffer"))
+        } else if !self.is_unique_writer() {
+            Err(Error("Can't extend when other DivBufMuts are active"))
+        } else {
             self.extend_unchecked(iter);
             Ok(())
-        } else {
-            Err(Error("Can't extend into the middle of a buffer"))
         }
     }
 
@@ -994,7 +1113,8 @@ impl DivBufMut {
     ///
     /// If this `DivBufMut` is not terminal, that is if it does not extend to
     /// the end of the `DivBufShared`, then this operation will return an error
-    /// and the buffer will not be modified.
+    /// and the buffer will not be modified.  Growing the buffer additionally
+    /// requires that this is the only `DivBufMut` for the shared storage.
     ///
     /// # Examples
     /// ```
@@ -1009,13 +1129,19 @@ impl DivBufMut {
         new_len: usize,
         value: u8,
     ) -> Result<(), Error> {
-        if self.is_terminal() {
-            let inner = unsafe { &mut *self.inner };
-            inner.vec.resize(new_len + self.begin, value);
+        if !self.is_terminal() {
+            Err(Error("Can't resize from a non-terminal buffer"))
+        } else if new_len > self.len && !self.is_unique_writer() {
+            Err(Error("Can't grow when other DivBufMuts are active"))
+        } else {
+            let inner = unsafe { &*self.inner };
+            unsafe {
+                inner
+                    .with_vec_mut(|vec| vec.resize(new_len + self.begin, value))
+            };
+            inner.publish_vec_meta();
             self.len = new_len;
             Ok(())
-        } else {
-            Err(Error("Can't resize from a non-terminal buffer"))
         }
     }
 
@@ -1025,7 +1151,7 @@ impl DivBufMut {
     /// If `len` is greater than the buffer's current length, this has no
     /// effect.
     ///
-    /// Like [`try_extend`], will fail if this DivButMut is non-terminal.
+    /// Like [`try_extend`], will fail if this DivBufMut is non-terminal.
     ///
     /// # Examples
     ///
@@ -1040,8 +1166,9 @@ impl DivBufMut {
     /// [`try_extend`]: #method.try_extend
     pub fn try_truncate(&mut self, len: usize) -> Result<(), Error> {
         if self.is_terminal() {
-            let inner = unsafe { &mut *self.inner };
-            inner.vec.truncate(self.begin + len);
+            let inner = unsafe { &*self.inner };
+            unsafe { inner.with_vec_mut(|vec| vec.truncate(self.begin + len)) };
+            inner.publish_vec_meta();
             self.len = cmp::min(self.len, len);
             Ok(())
         } else {
@@ -1078,24 +1205,19 @@ impl DivBufMut {
 
 impl AsRef<[u8]> for DivBufMut {
     fn as_ref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl Borrow<[u8]> for DivBufMut {
     fn borrow(&self) -> &[u8] {
-        let inner = unsafe { &*self.inner };
-        &inner.vec[..]
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl BorrowMut<[u8]> for DivBufMut {
     fn borrow_mut(&mut self) -> &mut [u8] {
-        let inner = unsafe { &mut *self.inner };
-        &mut inner.vec[..]
+        unsafe { (*self.inner).slice_mut(self.begin, self.len) }
     }
 }
 
@@ -1103,32 +1225,22 @@ impl ops::Deref for DivBufMut {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl ops::DerefMut for DivBufMut {
     fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            let inner = &mut *self.inner;
-            &mut inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice_mut(self.begin, self.len) }
     }
 }
 
 impl Drop for DivBufMut {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.accessors.fetch_sub(ONE_WRITER, Release) == ONE_WRITER
-            && inner.sharers.load(Relaxed) == 0
-        {
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.accessors.fetch_sub(ONE_WRITER, Release);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }
@@ -1139,10 +1251,14 @@ impl<'a> Extend<&'a u8> for DivBufMut {
         T: IntoIterator<Item = &'a u8>,
     {
         // panic if this DivBufMut does not extend to the end of the
-        // DivBufShared
+        // DivBufShared, or if other writers share the storage
         assert!(
             self.is_terminal(),
             "Can't extend into the middle of a buffer"
+        );
+        assert!(
+            self.is_unique_writer(),
+            "Can't extend when other DivBufMuts are active"
         );
         self.extend_unchecked(iter);
     }
@@ -1188,9 +1304,9 @@ impl PartialOrd for DivBufMut {
 // guaranteeing that it won't be freed as long as a `DivBufMut` exists.  No method
 // allows that pointer to be mutated.  Atomic refcounts also guarantee that no
 // more than one writer at a time can modify `inner`'s contents (as long as
-// DivBufMut is Sync, which it is).  Thereforce, DivBufMut is Send.  And while
+// DivBufMut is Sync, which it is).  Therefore, DivBufMut is Send.  And while
 // DivBufMut allows `inner`'s contents to be mutated, it does not provide
-// interior mutability; a &mut DivButMut is required.  Therefore, DivBufMut is
+// interior mutability; a &mut DivBufMut is required.  Therefore, DivBufMut is
 // Sync as well.
 unsafe impl Send for DivBufMut {}
 unsafe impl Sync for DivBufMut {}
@@ -1212,9 +1328,18 @@ impl io::Write for DivBufMut {
 }
 
 impl DivBufInaccessible {
+    /// Whether `[begin, begin + len)` still lies in the shared buffer.
+    fn window_fits(&self, inner_len: usize) -> bool {
+        self.begin
+            .checked_add(self.len)
+            .is_some_and(|end| end <= inner_len)
+    }
+
     /// Try to upgrade to a [`DivBuf`].
     ///
-    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer.
+    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer,
+    /// or if the recorded window no longer lies within the buffer (for example
+    /// because it was truncated).
     ///
     /// # Examples
     /// ```
@@ -1230,7 +1355,13 @@ impl DivBufInaccessible {
         if inner.accessors.fetch_add(1, Acquire) >> WRITER_SHIFT != 0 {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
+        } else if !self.window_fits(inner.len.load(Acquire)) {
+            inner.accessors.fetch_sub(1, Relaxed);
+            Err(Error(
+                "Cannot upgrade: the recorded window extends past the buffer",
+            ))
         } else {
+            inner.inc_refs();
             Ok(DivBuf {
                 inner: self.inner,
                 begin: self.begin,
@@ -1241,7 +1372,9 @@ impl DivBufInaccessible {
 
     /// Try to upgrade to a [`DivBufMut`].
     ///
-    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer.
+    /// Will fail if there are any [`DivBufMut`]s referring to this same buffer,
+    /// or if the recorded window no longer lies within the buffer (for example
+    /// because it was truncated).
     ///
     /// # Examples
     /// ```
@@ -1259,11 +1392,20 @@ impl DivBufInaccessible {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
-            Ok(DivBufMut {
-                inner: self.inner,
-                begin: self.begin,
-                len:   self.len,
-            })
+            if self.window_fits(inner.len.load(Acquire)) {
+                inner.inc_refs();
+                Ok(DivBufMut {
+                    inner: self.inner,
+                    begin: self.begin,
+                    len:   self.len,
+                })
+            } else {
+                inner.accessors.fetch_sub(ONE_WRITER, Relaxed);
+                Err(Error(
+                    "Cannot upgrade: the recorded window extends past the \
+                     buffer",
+                ))
+            }
         } else {
             Err(Error("Cannot upgrade when DivBufMuts are active"))
         }
@@ -1275,6 +1417,7 @@ impl Clone for DivBufInaccessible {
         let inner = unsafe { &*self.inner };
         let old = inner.sharers.fetch_add(1, Acquire);
         debug_assert!(old > 0);
+        inner.inc_refs();
         DivBufInaccessible {
             inner: self.inner,
             begin: self.begin,
@@ -1286,15 +1429,9 @@ impl Clone for DivBufInaccessible {
 impl Drop for DivBufInaccessible {
     fn drop(&mut self) {
         let inner = unsafe { &*self.inner };
-        if inner.sharers.fetch_sub(1, Release) == 1
-            && inner.accessors.load(Relaxed) == 0
-        {
-            // See the comments in std::sync::Arc::drop for why the fence is
-            // required.
-            atomic::fence(Acquire);
-            unsafe {
-                drop(Box::from_raw(self.inner));
-            }
+        inner.sharers.fetch_sub(1, Relaxed);
+        unsafe {
+            Inner::release(self.inner);
         }
     }
 }

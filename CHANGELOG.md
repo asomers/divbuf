@@ -4,6 +4,38 @@
 
 - The MSRV has been raised to 1.80.0.
 
+- A terminal `DivBufMut` may `extend`, `try_extend`, `reserve`, or grow via
+  `try_resize` only when it is the unique writer, because growth may reallocate
+  the inner `Vec`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+### Fixed
+
+- Dropping a `DivBuf` (or `DivBufMut`) concurrently with its `DivBufShared` no
+  longer double-frees or leaks the inner buffer.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `Borrow` and `BorrowMut` now return the handle's window, matching `AsRef`
+  and `Deref`, instead of the entire backing `Vec`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `DivBufMut` no longer forms `&mut Inner` while sibling handles may exist;
+  the backing `Vec` is mutated through `UnsafeCell`.  That was a violation of
+  the Stacked Borrows memory model.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `DivBufShared::{len, capacity, is_empty}` no longer race with a live
+  `DivBufMut`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `Debug` for `DivBufShared` no longer prints the inner `Vec`, which could
+  race with a live `DivBufMut`.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
+- `DivBufInaccessible::{try_const, try_mut}` now fail if the recorded window
+  extends past the buffer, for example after a later truncation.
+  ([#33](https://github.com/asomers/divbuf/pull/33))
+
 ## [0.4.1] - 2025-02-20
 
 ### Fixed

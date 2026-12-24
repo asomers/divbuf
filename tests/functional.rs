@@ -197,8 +197,8 @@ mod divbufshared {
         let v = Vec::<u8>::with_capacity(64);
         let dbs = DivBufShared::from(v);
         let output = format!("{:?}", dbs);
-        let expected = "DivBufShared { inner: Inner { vec: [], accessors: 0, \
-                        sharers: 1 } }";
+        let expected = "DivBufShared { inner: Inner { len: 0, capacity: 64, \
+                        accessors: 0, sharers: 1, refs: 1 } }";
         assert_eq!(output, expected);
     }
 
@@ -365,6 +365,13 @@ mod divbuf_ {
         let db0 = dbs.try_const().unwrap();
         let s: &[u8] = db0.borrow();
         assert_eq!(s, &[1, 2, 3]);
+
+        let mut db_left = dbs.try_const().unwrap();
+        let db_right = db_left.split_off(1);
+        let left: &[u8] = db_left.borrow();
+        let right: &[u8] = db_right.borrow();
+        assert_eq!(left, &[1]);
+        assert_eq!(right, &[2, 3]);
     }
 
     #[test]
@@ -725,6 +732,56 @@ mod divbuf_inaccessible {
         drop(db0);
         dbi.try_mut().unwrap();
     }
+
+    /// Truncation that leaves the recorded window in bounds still upgrades.
+    #[test]
+    pub fn try_const_after_truncate_in_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let left = dbm.split_to(3);
+        let dbi = left.clone_inaccessible();
+        drop(left);
+        dbm.try_truncate(0).unwrap();
+        drop(dbm);
+        assert_eq!(&dbi.try_const().unwrap()[..], &[1, 2, 3]);
+    }
+
+    /// A window past the truncated length cannot be upgraded.
+    #[test]
+    pub fn try_const_after_truncate_out_of_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let tail = dbm.split_off(4);
+        let dbi = tail.clone_inaccessible();
+        dbm.unsplit(tail).unwrap();
+        dbm.try_truncate(3).unwrap();
+        drop(dbm);
+        dbi.try_const().unwrap_err();
+    }
+
+    #[test]
+    pub fn try_mut_after_truncate_in_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let left = dbm.split_to(3);
+        let dbi = left.clone_inaccessible();
+        drop(left);
+        dbm.try_truncate(0).unwrap();
+        drop(dbm);
+        assert_eq!(&dbi.try_mut().unwrap()[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    pub fn try_mut_after_truncate_out_of_bounds() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let tail = dbm.split_off(4);
+        let dbi = tail.clone_inaccessible();
+        dbm.unsplit(tail).unwrap();
+        dbm.try_truncate(3).unwrap();
+        drop(dbm);
+        dbi.try_mut().unwrap_err();
+    }
 }
 
 //
@@ -758,6 +815,17 @@ mod divbuf_mut {
     }
 
     #[test]
+    pub fn borrow_split() {
+        let dbs = DivBufShared::from(vec![1, 2, 3]);
+        let mut dbm_left = dbs.try_mut().unwrap();
+        let dbm_right = dbm_left.split_off(1);
+        let left: &[u8] = dbm_left.borrow();
+        let right: &[u8] = dbm_right.borrow();
+        assert_eq!(left, &[1]);
+        assert_eq!(right, &[2, 3]);
+    }
+
+    #[test]
     pub fn borrowmut() {
         let dbs = DivBufShared::from(vec![1, 2, 3]);
         {
@@ -768,6 +836,29 @@ mod divbuf_mut {
         let db0 = dbs.try_const().unwrap();
         let slice: &[u8] = &db0;
         assert_eq!(slice, &[9, 2, 3]);
+    }
+
+    #[test]
+    pub fn borrowmut_split() {
+        let dbs = DivBufShared::from(vec![1, 2, 3]);
+        let mut dbm_left = dbs.try_mut().unwrap();
+        let mut dbm_right = dbm_left.split_off(1);
+        {
+            let s: &mut [u8] = dbm_left.borrow_mut();
+            s[0] = 9;
+        }
+        let right: &[u8] = dbm_right.borrow();
+        assert_eq!(right, &[2, 3]);
+        {
+            let s: &mut [u8] = dbm_right.borrow_mut();
+            s[0] = 8;
+        }
+        let left: &[u8] = dbm_left.borrow();
+        assert_eq!(left, &[9]);
+        drop(dbm_left);
+        drop(dbm_right);
+        let db0 = dbs.try_const().unwrap();
+        assert_eq!(&db0[..], &[9, 8, 3]);
     }
 
     #[test]
@@ -854,6 +945,15 @@ mod divbuf_mut {
     }
 
     #[test]
+    #[should_panic(expected = "extend when other DivBufMuts are active")]
+    pub fn extend_with_sibling() {
+        let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6]);
+        let mut dbm = dbs.try_mut().unwrap();
+        let _left = dbm.split_to(3);
+        dbm.extend([7, 8, 9].iter());
+    }
+
+    #[test]
     pub fn freeze() {
         let dbs = DivBufShared::from(vec![1, 2, 3, 4, 5, 6, 7, 8]);
         {
@@ -925,6 +1025,16 @@ mod divbuf_mut {
         let mut dbm = dbs.try_mut().unwrap();
         let mut left_half = dbm.split_to(3);
         left_half.reserve(128);
+    }
+
+    #[test]
+    #[should_panic(expected = "reserve when other DivBufMuts are active")]
+    pub fn reserve_with_sibling() {
+        let v = vec![1, 2, 3, 4, 5, 6];
+        let dbs = DivBufShared::from(v);
+        let mut dbm = dbs.try_mut().unwrap();
+        let _left_half = dbm.split_to(3);
+        dbm.reserve(128);
     }
 
     #[test]
@@ -1018,6 +1128,8 @@ mod divbuf_mut {
             // Extending from the middle of the vec should fail
             let mut dbm1 = dbm0.split_to(2);
             assert!(dbm1.try_extend([7, 8, 9].iter()).is_err());
+            // Extending a terminal handle should fail while a sibling exists
+            assert!(dbm0.try_extend([7, 8, 9].iter()).is_err());
         }
 
         // verify that dbs.inner.vec was extended the first time, but not the
@@ -1045,10 +1157,17 @@ mod divbuf_mut {
             assert!(dbm1.try_resize(3, 42).is_err());
             assert!(dbm1.try_resize(10, 42).is_err());
             assert_eq!(dbs.len(), 4);
-            // Resizing a terminal DivBufMut should work, even if it doesn't start
-            // at the vector's beginning
+            // Growing a terminal handle should fail while a sibling exists
+            assert!(dbm0.try_resize(5, 0).is_err());
+            assert_eq!(dbs.len(), 4);
+            // Shrinking a terminal DivBufMut still works with a sibling
+            assert!(dbm0.try_resize(1, 0).is_ok());
+            assert_eq!(&dbm0[..], &[3][..]);
+            drop(dbm1);
+            // Growing works again once this is the unique writer, even if it
+            // doesn't start at the vector's beginning
             assert!(dbm0.try_resize(5, 0).is_ok());
-            assert_eq!(&dbm0[..], &[3, 4, 0, 0, 0][..]);
+            assert_eq!(&dbm0[..], &[3, 0, 0, 0, 0][..]);
         }
     }
 
@@ -1069,8 +1188,8 @@ mod divbuf_mut {
             let mut dbm1 = dbm0.split_to(2);
             assert!(dbm1.try_truncate(3).is_err());
             assert_eq!(dbs.len(), 4);
-            // Truncating a terminal DivBufMut should work, even if it doesn't start
-            // at the vector's beginning
+            // Truncating a terminal DivBufMut should work, even if it doesn't
+            // start at the vector's beginning
             assert!(dbm0.try_truncate(1).is_ok());
             assert_eq!(dbs.len(), 3);
         }
