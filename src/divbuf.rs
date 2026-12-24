@@ -2,6 +2,7 @@
 
 use std::{
     borrow::{Borrow, BorrowMut},
+    cell::UnsafeCell,
     cmp,
     error,
     fmt::{self, Debug, Formatter},
@@ -10,6 +11,7 @@ use std::{
     mem,
     ops,
     ptr,
+    slice,
     sync::atomic::{
         self,
         AtomicUsize,
@@ -114,16 +116,70 @@ impl Iterator for ChunksMut {
 }
 
 // LCOV_EXCL_START
-#[derive(Debug)]
 struct Inner {
-    vec:       Vec<u8>,
+    vec:       UnsafeCell<Vec<u8>>,
     /// Stores the number of readers in the low half, and writers in the high
     /// half.
     accessors: AtomicUsize,
     /// Stores the total number of DivBufShareds owning this Inner
     sharers:   AtomicUsize,
 }
+
+impl Debug for Inner {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("Inner")
+            .field("vec", self.vec())
+            .field("accessors", &self.accessors)
+            .field("sharers", &self.sharers)
+            .finish()
+    }
+}
 // LCOV_EXCL_STOP
+
+impl Inner {
+    fn vec(&self) -> &Vec<u8> {
+        // SAFETY: `vec` is only mutated through `vec_mut`, which never forms
+        // `&mut Inner`. Shared references to `Inner` may exist on other
+        // handles at the same time.
+        unsafe { &*self.vec.get() }
+    }
+
+    /// # Safety
+    ///
+    /// Caller must ensure this unique borrow of the `Vec` does not overlap
+    /// another unique borrow of it.
+    unsafe fn vec_mut(&self) -> &mut Vec<u8> {
+        &mut *self.vec.get()
+    }
+
+    /// # Safety
+    ///
+    /// `begin + len` must be in bounds, and the returned slice must not
+    /// overlap a live unique borrow of the same bytes.
+    unsafe fn slice(&self, begin: usize, len: usize) -> &[u8] {
+        debug_assert!(begin
+            .checked_add(len)
+            .is_some_and(|end| end <= self.vec().len()));
+        slice::from_raw_parts((*self.vec.get()).as_ptr().add(begin), len)
+    }
+
+    /// # Safety
+    ///
+    /// `begin + len` must be in bounds, and the returned slice must not
+    /// overlap a live unique borrow of the same bytes.
+    #[allow(clippy::mut_from_ref)] // Unsafe for a reason.
+    unsafe fn slice_mut(&self, begin: usize, len: usize) -> &mut [u8] {
+        debug_assert!(begin
+            .checked_add(len)
+            .is_some_and(|end| end <= self.vec().len()));
+        // Use `as_ptr` rather than `as_mut_ptr` so we do not unique-borrow
+        // the entire `Vec` while sibling windows may be live.
+        slice::from_raw_parts_mut(
+            (*self.vec.get()).as_ptr().add(begin) as *mut u8,
+            len,
+        )
+    }
+}
 
 /// The "entry point" to the `divbuf` crate.
 ///
@@ -242,19 +298,19 @@ impl DivBufShared {
     /// Returns the number of bytes the buffer can hold without reallocating.
     pub fn capacity(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec.capacity()
+        inner.vec().capacity()
     }
 
     /// Returns true if the `DivBufShared` has length 0
     pub fn is_empty(&self) -> bool {
         let inner = unsafe { &*self.inner };
-        inner.vec.is_empty()
+        inner.vec().is_empty()
     }
 
     /// Returns the number of bytes contained in this buffer.
     pub fn len(&self) -> usize {
         let inner = unsafe { &*self.inner };
-        inner.vec.len()
+        inner.vec().len()
     }
 
     #[deprecated(since = "0.3.1", note = "use try_const instead")]
@@ -282,7 +338,7 @@ impl DivBufShared {
             inner.accessors.fetch_sub(1, Relaxed);
             Err(Error("Cannot create a DivBuf when DivBufMuts are active"))
         } else {
-            let l = inner.vec.len();
+            let l = inner.vec().len();
             Ok(DivBuf {
                 inner: self.inner,
                 begin: 0,
@@ -311,7 +367,7 @@ impl DivBufShared {
             .compare_exchange(0, ONE_WRITER, AcqRel, Acquire)
             .is_ok()
         {
-            let l = inner.vec.len();
+            let l = inner.vec().len();
             Ok(DivBufMut {
                 inner: self.inner,
                 begin: 0,
@@ -388,7 +444,7 @@ impl From<Vec<u8>> for DivBufShared {
         let rc = AtomicUsize::new(0);
         let sharers = AtomicUsize::new(1);
         let inner = Box::new(Inner {
-            vec: src,
+            vec: UnsafeCell::new(src),
             accessors: rc,
             sharers,
         });
@@ -424,9 +480,9 @@ impl TryFrom<DivBufShared> for Vec<u8> {
             // See the comments in std::sync::Arc::drop for why the fence is
             // required.
             atomic::fence(Acquire);
-            let mut inner_box = unsafe { Box::from_raw(buf.inner) };
+            let inner_box = unsafe { Box::from_raw(buf.inner) };
             mem::forget(buf);
-            Ok(mem::take(&mut inner_box.vec))
+            Ok(inner_box.vec.into_inner())
         } else {
             Err(buf)
         }
@@ -675,19 +731,13 @@ impl DivBuf {
 
 impl AsRef<[u8]> for DivBuf {
     fn as_ref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl Borrow<[u8]> for DivBuf {
     fn borrow(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
@@ -705,10 +755,7 @@ impl ops::Deref for DivBuf {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
@@ -800,10 +847,10 @@ impl DivBufMut {
     where
         T: IntoIterator<Item = &'a u8>,
     {
-        let inner = unsafe { &mut *self.inner };
-        let oldlen = inner.vec.len();
-        inner.vec.extend(iter);
-        self.len += inner.vec.len() - oldlen;
+        let vec = unsafe { (*self.inner).vec_mut() };
+        let oldlen = vec.len();
+        vec.extend(iter);
+        self.len += vec.len() - oldlen;
     }
 
     /// Downgrade this `DivBufMut` into a read-only `DivBuf`
@@ -869,7 +916,7 @@ impl DivBufMut {
     /// Returns true if the `DivBufMut` extends to the end of the `DivBufShared`
     fn is_terminal(&self) -> bool {
         let inner = unsafe { &*self.inner };
-        let oldlen = inner.vec.len();
+        let oldlen = inner.vec().len();
         self.begin + self.len == oldlen
     }
 
@@ -892,8 +939,8 @@ impl DivBufMut {
             self.is_terminal(),
             "Can't reserve from the middle of a buffer"
         );
-        let inner = unsafe { &mut *self.inner };
-        inner.vec.reserve(additional)
+        let inner = unsafe { &*self.inner };
+        unsafe { inner.vec_mut().reserve(additional) }
     }
 
     /// Splits the DivBufMut into two at the given index.
@@ -1012,8 +1059,8 @@ impl DivBufMut {
         value: u8,
     ) -> Result<(), Error> {
         if self.is_terminal() {
-            let inner = unsafe { &mut *self.inner };
-            inner.vec.resize(new_len + self.begin, value);
+            let inner = unsafe { &*self.inner };
+            unsafe { inner.vec_mut().resize(new_len + self.begin, value) };
             self.len = new_len;
             Ok(())
         } else {
@@ -1042,8 +1089,8 @@ impl DivBufMut {
     /// [`try_extend`]: #method.try_extend
     pub fn try_truncate(&mut self, len: usize) -> Result<(), Error> {
         if self.is_terminal() {
-            let inner = unsafe { &mut *self.inner };
-            inner.vec.truncate(self.begin + len);
+            let inner = unsafe { &*self.inner };
+            unsafe { inner.vec_mut().truncate(self.begin + len) };
             self.len = cmp::min(self.len, len);
             Ok(())
         } else {
@@ -1080,28 +1127,19 @@ impl DivBufMut {
 
 impl AsRef<[u8]> for DivBufMut {
     fn as_ref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl Borrow<[u8]> for DivBufMut {
     fn borrow(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl BorrowMut<[u8]> for DivBufMut {
     fn borrow_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            let inner = &mut *self.inner;
-            &mut inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice_mut(self.begin, self.len) }
     }
 }
 
@@ -1109,19 +1147,13 @@ impl ops::Deref for DivBufMut {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        unsafe {
-            let inner = &*self.inner;
-            &inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice(self.begin, self.len) }
     }
 }
 
 impl ops::DerefMut for DivBufMut {
     fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe {
-            let inner = &mut *self.inner;
-            &mut inner.vec[self.begin..(self.begin + self.len)][..]
-        }
+        unsafe { (*self.inner).slice_mut(self.begin, self.len) }
     }
 }
 
