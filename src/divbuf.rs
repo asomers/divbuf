@@ -540,7 +540,7 @@ impl DivBuf {
 
     /// Break the buffer up into equal sized chunks
     ///
-    /// Returns an interator which will yield equal sized chunks as smaller
+    /// Returns an iterator which will yield equal sized chunks as smaller
     /// `DivBuf`s.  If the `DivBuf` is not evenly divisible by `size`, then the
     /// last chunk will be smaller.  This method is based on
     /// `slice::chunks`, but with a few key differences:
@@ -893,7 +893,7 @@ impl DivBufMut {
     /// [`try_mut`]: struct.DivBuf.html#method.try_mut
     pub fn freeze(self) -> DivBuf {
         // Construct a new DivBuf, then drop self.  We know that there are no
-        // other DivButMuts that overlap with this one, so it's safe to create a
+        // other DivBufMuts that overlap with this one, so it's safe to create a
         // DivBuf whose range is restricted to what self covers
         let inner = unsafe { &*self.inner };
         let old_accessors = inner.accessors.fetch_add(1, Relaxed);
@@ -907,7 +907,7 @@ impl DivBufMut {
 
     /// Break the buffer up into equal sized chunks
     ///
-    /// Returns an interator which will yield equal sized chunks as smaller
+    /// Returns an iterator which will yield equal sized chunks as smaller
     /// `DivBufMut`s.  If the `DivBufMut` is not evenly divisible by `size`,
     /// then the last chunk will be smaller.  This method is based on
     /// `slice::chunk_muts`, but with a few key differences:
@@ -1118,7 +1118,7 @@ impl DivBufMut {
     /// If `len` is greater than the buffer's current length, this has no
     /// effect.
     ///
-    /// Like [`try_extend`], will fail if this DivButMut is non-terminal.
+    /// Like [`try_extend`], will fail if this DivBufMut is non-terminal.
     ///
     /// # Examples
     ///
@@ -1275,9 +1275,9 @@ impl PartialOrd for DivBufMut {
 // guaranteeing that it won't be freed as long as a `DivBufMut` exists.  No method
 // allows that pointer to be mutated.  Atomic refcounts also guarantee that no
 // more than one writer at a time can modify `inner`'s contents (as long as
-// DivBufMut is Sync, which it is).  Thereforce, DivBufMut is Send.  And while
+// DivBufMut is Sync, which it is).  Therefore, DivBufMut is Send.  And while
 // DivBufMut allows `inner`'s contents to be mutated, it does not provide
-// interior mutability; a &mut DivButMut is required.  Therefore, DivBufMut is
+// interior mutability; a &mut DivBufMut is required.  Therefore, DivBufMut is
 // Sync as well.
 unsafe impl Send for DivBufMut {}
 unsafe impl Sync for DivBufMut {}
